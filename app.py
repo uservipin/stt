@@ -1,287 +1,290 @@
-
-import streamlit as st
-import wave
-import pyaudio
-from transformers import pipeline
-import pandas as pd 
-from datetime import datetime
-import time
-
 import os
-import io
-import mimetypes
 import time
-from typing import Union, Optional
-from azure.storage.blob import BlobServiceClient, ContentSettings
-from azure.identity import ClientSecretCredential
+import queue
+from typing import Dict
+import streamlit as st
 from dotenv import load_dotenv
+import azure.cognitiveservices.speech as speechsdk
+
+import re
+
+import pandas as pd
+from openai import OpenAI
+
+# --------------- Page ---------------
+st.set_page_config(page_title="Azure STT — Start/Stop", page_icon="🎤", layout="centered")
+st.subheader("🎤  Azure Speech-to-Text (Start/Stop)")
+
+load_dotenv()
+SPEECH_KEY = os.getenv("SPEECH_KEY")
+ENDPOINT   = os.getenv("ENDPOINT")
+
+import pandas as pd
+from openai import OpenAI
 
 
-VOICE_FILE = "recorded_audio.wav"
-TEXT_FILE_NAME = 'transcribed_text'
-VOICE_RECORDING_FOLDER = 'data/AudioRecording'
-VOICETOTEXTFILE = 'data/AudioToText'
-# Get voice data
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise RuntimeError("OPENAI_API_KEY is not set.")
 
+# Models
+client = OpenAI(api_key=OPENAI_API_KEY)
+# client = ChatOpenAI(model="gpt-4o", temperature=0, openai_api_key=OPENAI_API_KEY)
+# embedding_model = OpenAIEmbeddings(model="text-embedding-3-small")
 
-load_dotenv()  # loads .env in working dir
-client_id = os.getenv("CLIENT_ID")
-client_secret = os.getenv("CLIENT_SECRET")
-tenant_id = os.getenv("TENANT_ID") 
-storage_account = os.getenv("STORAGE_ACCOUNT")
-container_name= os.getenv("CONTAINER_NAME")
-azure_storage_accout = os.getenv("AZURE_blob")
+# client: LangChain chat model (reads OPENAI_API_KEY from env if set)
+# client = ChatOpenAI(model="gpt-4o-mini", temperature=0)
 
+# --------------- Session State ---------------
+if "recognizer" not in st.session_state:
+    st.session_state.recognizer = None
+if "is_listening" not in st.session_state:
+    st.session_state.is_listening = False
+if "partial_text" not in st.session_state:
+    st.session_state.partial_text = ""
+if "final_text" not in st.session_state:
+    st.session_state.final_text = ""
+if "status" not in st.session_state:
+    st.session_state.status = "Idle"
+if "error_msg" not in st.session_state:
+    st.session_state.error_msg = ""
+if "event_q" not in st.session_state:
+    st.session_state.event_q = queue.Queue()   # thread-safe bridge
 
-
-# Convert voice into text
-# Extract key points from text for analysis
-# Load csv data using padas dataframe
-# Apply filter on df using gen ai 
-# Display data 
-
-def save_audio_as_wave(audio_file, filename):
-    """
-    Save the recorded audio input (UploadedFile) into a .wav file.
-    """
-    # Read file content
-    audio_bytes = audio_file.getvalue()
-
-    # Write bytes directly as .wav
-    with open(filename, "wb") as f:
-        f.write(audio_bytes)
-
-def record_audio(voice_file_folder, voice_file_name):
-    st.write("🎤 Press and hold to record your voice")
-
-    # Record audio (hold button to record, release to stop)
-    audio_value = st.audio_input("Record a voice message")
-
-    if audio_value:
-        st.audio(audio_value)
-        save_audio_as_wave(audio_value,voice_file_folder+'/'+voice_file_name)
-        st.write("Audio Saved as recorded_audio")
-
-def speechToText(text_file,voice_file):
-
-    pipe = pipeline("automatic-speech-recognition", model="openai/whisper-small")
-    print("Voice Path: ------------------",voice_file)
-    result = pipe(voice_file)
-
-    # print(result["text"])
-    with open (text_file , "w") as f:
-        f.write(result["text"])
-    
-    return result['text']
-
-
-# Azure Files
-
-def login_auth(tenant_id,client_id,client_secret):
-    # Build credential
-    credential = ClientSecretCredential(
-    tenant_id=tenant_id,
-    client_id= client_id,
-    client_secret=client_secret
-    )
-
-    # Optional quick validation of AAD token (helps debug auth issues)
+# --------------- Drain queue on main thread ---------------
+def drain_events():
     try:
-        token = credential.get_token("https://storage.azure.com/.default")
-        print("Got AAD token; expires on", token.expires_on)
-        return credential
-    except Exception as e:
-        print("Failed to acquire AAD token:", e)
-        raise 
-        return False
-
-
-
-def upload_to_azure_blob(
-    data: Union[str, bytes, bytearray, io.IOBase],
-    container_name: str,
-    blob_name: str,
-    *,
-    # Option 1 (connection string)
-    connection_string: Optional[str] = None,
-    # Option 2 (Azure AD Client Secret)
-    account_url: Optional[str] = None,  # e.g. "https://<account>.blob.core.windows.net"
-    tenant_id: Optional[str] = None,
-    client_id: Optional[str] = None,
-    client_secret: Optional[str] = None,
-    # Optional generic credential object (if you have a pre-built credential)
-    credential: Optional[object] = None,
-    overwrite: bool = False,
-    content_type: Optional[str] = None,
-    max_retries: int = 3,
-    retry_delay_seconds: float = 1.0
-) -> str:
-    """
-    Upload 'data' to Azure Blob Storage using either a connection string OR
-    Azure AD ClientSecretCredential (tenant_id, client_id, client_secret) OR
-    an existing credential + account_url.
-
-    Authentication precedence:
-      1) If client_secret is provided, ClientSecretCredential will be used (account_url must be provided).
-      2) Else if connection_string provided, use it.
-      3) Else if account_url and credential provided, use them.
-      4) Otherwise ValueError.
-
-    Returns:
-      - Blob URL (str) on success.
-
-    Raises:
-      - ValueError for missing authentication info or invalid data
-      - Exception for upload failures after retries
-    """
-
-    # Build the BlobServiceClient based on provided auth info
-    service_client = None
-
-    if client_secret:
-        # Use ClientSecretCredential
-        if not (tenant_id and client_id and account_url):
-            raise ValueError("tenant_id, client_id and account_url are required when using client_secret authentication.")
-        aad_cred = ClientSecretCredential(tenant_id=tenant_id, client_id=client_id, client_secret=client_secret)
-        service_client = BlobServiceClient(account_url=account_url, credential=aad_cred)
-    elif connection_string:
-        service_client = BlobServiceClient.from_connection_string(connection_string)
-    elif account_url and credential:
-        service_client = BlobServiceClient(account_url=account_url, credential=credential)
-    else:
-        raise ValueError("Provide either client_secret (with tenant_id/client_id/account_url), or connection_string, or account_url with credential.")
-
-    # Ensure container exists (idempotent)
-    container_client = service_client.get_container_client(container_name)
-    try:
-        container_client.create_container()
-    except Exception:
-        # if it already exists or creation fails for other benign reasons, ignore
+        while True:
+            evt: Dict = st.session_state.event_q.get_nowait()
+            etype = evt.get("type")
+            if etype == "partial":
+                st.session_state.partial_text = evt.get("text", "")
+            elif etype == "final":
+                chunk = evt.get("text", "")
+                if chunk:
+                    st.session_state.final_text = (st.session_state.final_text + " " + chunk).strip()
+                st.session_state.partial_text = ""  # clear partial once finalized
+            elif etype == "status":
+                st.session_state.status = evt.get("text", "")
+            elif etype == "error":
+                st.session_state.error_msg = evt.get("text", "")
+    except queue.Empty:
         pass
 
-    # Resolve the input data into a readable stream and decide content type if not provided
-    stream = None
-    should_close_stream = False
-    resolved_content_type = content_type
+# --------------- Controls ---------------
+def recognize_from_microphone():
+    """Start continuous recognition and route events into a local queue reference (no Streamlit calls)."""
+    st.session_state.error_msg = ""
+    st.session_state.partial_text = ""
+    st.session_state.final_text = ""
 
-    # If data is a string and path exists -> upload file content
-    if isinstance(data, str) and os.path.exists(data):
-        file_path = data
-        stream = open(file_path, "rb")
-        should_close_stream = True
-        if not resolved_content_type:
-            resolved_content_type, _ = mimetypes.guess_type(file_path)
-    elif isinstance(data, (bytes, bytearray)):
-        stream = io.BytesIO(bytes(data))
-        should_close_stream = True
-    elif hasattr(data, "read"):
-        # file-like object
-        stream = data
-    elif isinstance(data, str):
-        # plain string but not a path -> treat as text
-        stream = io.BytesIO(data.encode("utf-8"))
-        should_close_stream = True
-        if not resolved_content_type:
-            resolved_content_type = "text/plain; charset=utf-8"
-    else:
-        raise ValueError("Unsupported data type for upload_to_azure_blob")
+    if not SPEECH_KEY or not ENDPOINT:
+        st.session_state.error_msg = "Please set SPEECH_KEY and ENDPOINT in your .env file."
+        return
 
-    if not resolved_content_type:
-        resolved_content_type = "application/octet-stream"
+    try:
+        speech_config = speechsdk.SpeechConfig(subscription=SPEECH_KEY, endpoint=ENDPOINT)
+        speech_config.speech_recognition_language = "en-US"
+        audio_config = speechsdk.audio.AudioConfig(use_default_microphone=True)
+        rec = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
 
-    blob_client = container_client.get_blob_client(blob_name)
-    content_settings = ContentSettings(content_type=resolved_content_type)
+        # IMPORTANT: capture a plain reference to the queue so callbacks never touch st.session_state
+        event_q = st.session_state.event_q
 
-    last_exc = None
-    for attempt in range(1, max_retries + 1):
+        # Define callbacks LOCALLY so they close over event_q (no Streamlit access in background thread)
+        def _on_recognizing(evt: speechsdk.SpeechRecognitionEventArgs):
+            if evt and evt.result and evt.result.reason == speechsdk.ResultReason.RecognizingSpeech:
+                txt = (evt.result.text or "").strip()
+                if txt:
+                    event_q.put({"type": "partial", "text": txt})
+
+        def _on_recognized(evt: speechsdk.SpeechRecognitionEventArgs):
+            if not evt or not evt.result:
+                return
+            if evt.result.reason == speechsdk.ResultReason.RecognizedSpeech:
+                txt = (evt.result.text or "").strip()
+                if txt:
+                    event_q.put({"type": "final", "text": txt})
+            # ignore NoMatch silently
+
+        def _on_canceled(evt: speechsdk.SpeechRecognitionCanceledEventArgs):
+            reason  = getattr(evt, "reason", "Unknown")
+            details = getattr(evt, "error_details", "")
+            event_q.put({"type": "status", "text": f"Canceled: {reason}{' | ' + details if details else ''}"})
+
+        def _on_session_started(_evt):
+            event_q.put({"type": "status", "text": "Session started"})
+
+        def _on_session_stopped(_evt):
+            event_q.put({"type": "status", "text": "Session stopped"})
+
+        # Hook events
+        rec.recognizing.connect(_on_recognizing)
+        rec.recognized.connect(_on_recognized)
+        rec.canceled.connect(_on_canceled)
+        rec.session_started.connect(_on_session_started)
+        rec.session_stopped.connect(_on_session_stopped)
+
+        # Start
+        rec.start_continuous_recognition()
+        st.session_state.recognizer = rec
+        st.session_state.is_listening = True
+        st.session_state.status = "Listening… Speak into your microphone."
+    except Exception as e:
+        st.session_state.error_msg = f"Error starting recognition: {e}"
+        st.session_state.recognizer = None
+        st.session_state.is_listening = False
+
+def stop_recognition():
+    """Stop safely, then drain any final events so the transcript shows up."""
+    try:
+        rec = st.session_state.recognizer
+        if rec is not None:
+            rec.stop_continuous_recognition_async().get()
+            st.session_state.recognizer = None
+
+        # Drain any final events that arrive during shutdown (~0.8s total)
+        deadline = time.time() + 0.8
+        while time.time() < deadline:
+            drain_events()
+            time.sleep(0.05)
+
+        st.session_state.is_listening = False
+        st.session_state.status = "Stopped. Final transcript below."
+    except Exception as e:
+        st.session_state.error_msg = f"Error stopping recognition: {e}"
+
+def clear_state():
+    try:
+        rec = st.session_state.recognizer
+        if rec is not None:
+            rec.stop_continuous_recognition_async().get()
+    except Exception:
+        pass
+    st.session_state.recognizer = None
+    st.session_state.is_listening = False
+    st.session_state.partial_text = ""
+    st.session_state.final_text = ""
+    st.session_state.status = "Idle"
+    st.session_state.error_msg = ""
+    while not st.session_state.event_q.empty():
         try:
-            try:
-                stream.seek(0)
-            except Exception:
-                pass
+            st.session_state.event_q.get_nowait()
+        except queue.Empty:
+            break
 
-            blob_client.upload_blob(
-                stream,
-                overwrite=overwrite,
-                content_settings=content_settings
-            )
-
-            return blob_client.url
-
-        except Exception as e:
-            last_exc = e
-            if attempt == max_retries:
-                if should_close_stream:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-                raise Exception(f"Failed to upload blob after {max_retries} attempts. Last error: {e}") from e
-            time.sleep(retry_delay_seconds * attempt)
-
-    if should_close_stream:
-        try:
-            stream.close()
-        except Exception:
-            pass
-    raise last_exc or RuntimeError("Unknown failure in upload_to_azure_blob")
+# --------------- UI ---------------
+# with st.container():
+    # st.subheader("🧹 Clear")
+    # st.caption("Reset the app state (transcripts, status, and any active session).")
+    # st.button("Clear State", on_click=clear_state)
 
 
-def load_data():
-    df = pd.read_csv("deposit_data_50k.csv")
+st.title("CSV → DataFrame (simple)")
 
+uploaded = st.file_uploader("Upload a CSV file", type=["csv"])
+
+def get_df():
+    if uploaded is None:
+        return None
+    df = pd.read_csv(uploaded)
+    st.write(df.head(5))
+    st.session_state["df"] = df
     return df
 
-# Create filter condition 
+df = get_df()
 
-# Create Visualization
 
-# --- Streamlit app ---
-def main():
-    st.title("🎙️ Streamlit Audio Recorder Demo")
+def _strip_code_fences(text: str) -> str:
+    m = re.search(r"```(?:python)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    return m.group(1).strip() if m else text.strip()
 
-    text_file_folder = VOICETOTEXTFILE
-    voice_file_folder = VOICE_RECORDING_FOLDER
+def filter_cond(df, client, user_query):
+    # Create a specialized prompt for code generation
+    prompt = f"""
+    You are given a pandas DataFrame named df with columns: {list(df.columns)}.
+    and {df.head(2)} head of data, apply filter condition according to given data eg, small letter, capital, or title
 
-    now = datetime.now()
-    ts = now.strftime("%Y%m%d_%H%M%S")
+    Write Python code to filter this DataFrame based on the following condition:
+    '{user_query}'.
 
-    voice_file_name = f'voice_{ts}.wav'
-    text_file_name = f'voice_{ts}.txt'
-    audio_data = record_audio(voice_file_folder,voice_file_name)
-    # time.sleep(5)
+    Only return valid Python code that outputs the filtered DataFrame and put it into filtered_df variable
+    """
 
-    text_file = text_file_folder +'/'+text_file_name
-    voice_file = voice_file_folder +'/'+ voice_file_name
-    print("Voice File: ", voice_file)
-    text = speechToText(text_file,voice_file)
-
-    # Store text file in Azure Blob
-    upload_to_azure_blob(
-    data=text_file,
-    container_name="voiceanalytics",
-    blob_name=f"VoiceToTextRecords/{text_file_name}",
-    account_url=azure_storage_accout,
-    tenant_id= tenant_id,
-    client_id= client_id,
-    client_secret= client_secret,
-    overwrite=True
+    # Ask OpenAI to generate code
+    response = client.chat.completions.create(
+        model="gpt-4.1",   # or "gpt-4o-mini" for faster/cheaper
+        messages=[
+            {"role": "system", "content": "You are a Python assistant that converts text into pandas dataframe filters. do not give any additional test string "},
+            {"role": "user", "content": prompt}
+        ],
+        temperature=0
     )
 
-    # Store Voice data on Azure
-    upload_to_azure_blob(
-    data= voice_file,
-    container_name="voiceanalytics",
-    blob_name= f"VoiceRecords/{voice_file_name}",
-    account_url=azure_storage_accout,
-    tenant_id= tenant_id,
-    client_id= client_id,
-    client_secret= client_secret,
-    overwrite=True
-    )
+    # Extract generated code
+    generated_code = response.choices[0].message.content
+    print("Generated Code:\n", generated_code)
+
+    return generated_code
+
+def filter_df(df,filter_cond):
+    lhs, _, rhs = filter_cond.partition("=")   # splits only at the first '='
+    # lhs = lhs.strip()
+    rhs = rhs.strip()
+
+    # minimal, restricted environment
+    safe_globals = {"__builtins__": {}, "pd": pd}
+    safe_locals = {"df": df}
+    return eval(rhs, safe_globals, safe_locals)
 
 
-    st.write(text)
+# Optional: small hint showing it's stored
+# if df is not None:
+#     st.caption("✅ DataFrame stored in st.session_state['df']")
 
-if __name__ == "__main__":
-    main()
+
+if df is not None:
+
+    st.divider()
+    c1, c2= st.columns([1,1])
+    with c1:
+        st.button("🎤 Start", type="primary", disabled=st.session_state.is_listening, on_click=recognize_from_microphone)
+    with c2:
+        st.button("⏹ Stop", disabled=not st.session_state.is_listening, on_click=stop_recognition)
+
+    # Process any events that arrived since last run (before rendering)
+    drain_events()
+
+    st.caption(st.session_state.status)
+
+    # Final transcript (prefer final; fall back to last partial)
+    if not st.session_state.is_listening:
+        final_or_partial = st.session_state.final_text or st.session_state.partial_text
+        if final_or_partial:
+            st.markdown("##### 📝 Transcription")
+            st.write(final_or_partial)
+
+    # # Debug / State panel
+    # with st.expander("🔎 State (debug)"):
+    #     st.json({
+    #         "is_listening": st.session_state.is_listening,
+    #         "status": st.session_state.status,
+    #         "partial_text": st.session_state.partial_text,
+    #         "final_text_len": len(st.session_state.final_text),
+    #         "error_msg": st.session_state.error_msg,
+    #         "queue_size": st.session_state.event_q.qsize(),
+    #         "recognizer_active": st.session_state.recognizer is not None,
+    #     })
+    
+        if final_or_partial:
+            st.divider()
+            st.subheader("Filtered DataFrame")
+            filtered_cond = filter_cond(df, client, final_or_partial)
+            st.write(filtered_cond)
+
+            if filtered_cond:
+                result = filter_df(df, filtered_cond)
+                st.write(result)
+
+
+
