@@ -173,17 +173,6 @@ def clear_state():
         except queue.Empty:
             break
 
-# --------------- UI ---------------
-# with st.container():
-    # st.subheader("🧹 Clear")
-    # st.caption("Reset the app state (transcripts, status, and any active session).")
-    # st.button("Clear State", on_click=clear_state)
-
-
-st.title("CSV → DataFrame (simple)")
-
-uploaded = st.file_uploader("Upload a CSV file", type=["csv"])
-
 def get_df():
     if uploaded is None:
         return None
@@ -191,8 +180,6 @@ def get_df():
     st.write(df.head(5))
     st.session_state["df"] = df
     return df
-
-df = get_df()
 
 
 def _strip_code_fences(text: str) -> str:
@@ -238,9 +225,13 @@ def filter_df(df,filter_cond):
     return eval(rhs, safe_globals, safe_locals)
 
 
-# Optional: small hint showing it's stored
-# if df is not None:
-#     st.caption("✅ DataFrame stored in st.session_state['df']")
+st.title("CSV → DataFrame (simple)")
+
+uploaded = st.file_uploader("Upload a CSV file", type=["csv"])
+
+
+df = get_df()
+
 
 
 if df is not None:
